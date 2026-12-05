@@ -29,6 +29,4 @@ Kernel file table counts are open file descriptions, not the sum of process desc
 
 Anonymous inode subtypes appear in JSON. No socket endpoint correlation or fdinfo decoding is implemented. No persistent snapshot diff or automatic leak diagnosis is implemented. Sequential scanning deliberately limits concurrency. JSON may contain sensitive paths and process metadata; protect exported files.
 
-## Validation
 
-Build and vet with Go 1.23.2; native scan, two-sample JSON stream and a deleted-file fixture with duplicated descriptors exercised in a restricted Linux environment. Production permission and load behavior require local verification.
