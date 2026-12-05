@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"sort"
@@ -14,35 +17,49 @@ import (
 	"syscall"
 	"text/tabwriter"
 	"time"
+	"unicode"
 )
 
 type FDTypes struct {
-	Files    int
-	Sockets  int
-	Pipes    int
-	Anon     int
-	Devices  int
-	Other    int
-	Unknown  int
+	Files   int
+	Sockets int
+	Pipes   int
+	Anon    int
+	Devices int
+	Other   int
+	Unknown int
 }
 
 type ProcessInfo struct {
-	PID      int
-	UID      uint32
-	User     string
-	Command  string
-	FDs      int
-	Types    FDTypes
-	Deleted  []DeletedFD
+	PID        int
+	Start      uint64
+	Soft       string
+	Hard       string
+	Usage      *float64
+	Highest    int
+	Unresolved int
+	Cgroup     string
+	Anonymous  map[string]int
+	Growth     *int
+	UID        uint32
+	User       string
+	Command    string
+	FDs        int
+	Types      FDTypes
+	Deleted    []DeletedFD
 }
 
 type DeletedFD struct {
-	PID     int
-	FD      int
-	User    string
-	Command string
-	Target  string
-	Size    int64
+	PID      int
+	FD       int
+	User     string
+	Command  string
+	Target   string
+	Size     int64
+	Blocks   int64
+	Device   uint64
+	Inode    uint64
+	Verified bool
 }
 
 type SystemFD struct {
@@ -52,33 +69,85 @@ type SystemFD struct {
 }
 
 type Config struct {
-	Limit       int
+	Limit        int
 	DeletedLimit int
-	SortBy      string
-	ShowDeleted bool
-	All         bool
-	MinFDs      int
+	SortBy       string
+	ShowDeleted  bool
+	All          bool
+	MinFDs       int
+	PID          int
+	Interval     time.Duration
+	Count        int
+	JSON         bool
+	Color        bool
+	Deep         bool
+}
+
+type Report struct {
+	Timestamp  time.Time
+	System     SystemFD
+	Processes  []ProcessInfo
+	Skipped    int
+	Unresolved int
 }
 
 func main() {
 	config := parseFlags()
-
-	if _, err := os.Stat("/proc"); err != nil {
-		fatal("fd-sentinel requires a Linux /proc filesystem")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	previous := map[string]int{}
+	for iteration := 0; ; iteration++ {
+		systemFD, err := readSystemFD()
+		if err != nil {
+			fatal("cannot read system statistics: %v", err)
+		}
+		processes, skipped, err := scanProcesses(config)
+		if err != nil {
+			fatal("cannot scan /proc: %v", err)
+		}
+		next := map[string]int{}
+		for i := range processes {
+			p := &processes[i]
+			key := fmt.Sprintf("%d:%d", p.PID, p.Start)
+			if old, ok := previous[key]; ok && p.Unresolved == 0 {
+				delta := p.FDs - old
+				p.Growth = &delta
+			}
+			if p.Unresolved == 0 {
+				next[key] = p.FDs
+			}
+		}
+		previous = next
+		sortProcesses(processes, config.SortBy)
+		if config.JSON {
+			if err := json.NewEncoder(os.Stdout).Encode(Report{time.Now(), systemFD, processes, skipped, unresolved(processes)}); err != nil {
+				fatal("output: %v", err)
+			}
+		} else {
+			render(systemFD, processes, skipped, config)
+		}
+		if config.Interval == 0 || (config.Count > 0 && iteration+1 >= config.Count) {
+			return
+		}
+		timer := time.NewTimer(config.Interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
+}
 
-	systemFD, err := readSystemFD()
-	if err != nil {
-		fatal("cannot read system file descriptor statistics: %v", err)
+func unresolved(ps []ProcessInfo) int {
+	n := 0
+	for _, p := range ps {
+		n += p.Unresolved
 	}
+	return n
+}
 
-	processes, err := scanProcesses()
-	if err != nil {
-		fatal("cannot scan /proc: %v", err)
-	}
-
-	processes = filterProcesses(processes, config.MinFDs)
-	sortProcesses(processes, config.SortBy)
+func render(systemFD SystemFD, processes []ProcessInfo, skipped int, config Config) {
 
 	totalVisibleFDs := 0
 	totalDeleted := 0
@@ -115,7 +184,14 @@ func main() {
 		return deleted[i].Size > deleted[j].Size
 	})
 
+	if config.Color {
+		fmt.Print("\x1b[38;2;130;205;190m")
+	}
 	printHeader()
+	if config.Color {
+		fmt.Print("\x1b[0m")
+	}
+	fmt.Printf("Scan coverage: %d inspected, %d skipped; unresolved descriptors: %d\n", len(processes), skipped, unresolved(processes))
 	printSystemSummary(
 		systemFD,
 		len(processes),
@@ -130,7 +206,9 @@ func main() {
 		totalUnknown,
 	)
 
-	printProcesses(processes, config)
+	printProcesses(filterProcesses(processes, config.MinFDs), config)
+	printPressure(processes, config)
+	printUnique(deleted)
 
 	if config.ShowDeleted {
 		printDeleted(deleted, config.DeletedLimit, config.All)
@@ -157,7 +235,16 @@ func parseFlags() Config {
 		flag.PrintDefaults()
 	}
 
+	flag.IntVar(&config.PID, "pid", 0, "inspect only this PID")
+	flag.DurationVar(&config.Interval, "interval", 0, "repeat interval, e.g. 2s")
+	flag.IntVar(&config.Count, "count", 0, "maximum samples in watch mode")
+	flag.BoolVar(&config.JSON, "json", false, "emit JSON Lines")
+	flag.BoolVar(&config.Color, "color", false, "enable ANSI color")
+	flag.BoolVar(&config.Deep, "deep", false, "inspect cgroup metadata")
 	flag.Parse()
+	if config.PID < 0 || config.Count < 0 || config.Interval < 0 || (config.Interval > 0 && config.Interval < 100*time.Millisecond) {
+		fatal("invalid PID, count or interval")
+	}
 
 	if config.Limit < 1 {
 		config.Limit = 1
@@ -226,14 +313,15 @@ func readSystemFD() (SystemFD, error) {
 	}, nil
 }
 
-func scanProcesses() ([]ProcessInfo, error) {
+func scanProcesses(config Config) ([]ProcessInfo, int, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	processes := make([]ProcessInfo, 0, 256)
 
+	skipped := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -244,20 +332,28 @@ func scanProcesses() ([]ProcessInfo, error) {
 			continue
 		}
 
-		info, err := inspectProcess(pid)
+		if config.PID != 0 && pid != config.PID {
+			continue
+		}
+		info, err := inspectProcess(pid, config.Deep)
 		if err != nil {
+			skipped++
 			continue
 		}
 
 		processes = append(processes, info)
 	}
 
-	return processes, nil
+	return processes, skipped, nil
 }
 
-func inspectProcess(pid int) (ProcessInfo, error) {
+func inspectProcess(pid int, deep bool) (ProcessInfo, error) {
 	base := filepath.Join("/proc", strconv.Itoa(pid))
 
+	start, err := startTime(base)
+	if err != nil {
+		return ProcessInfo{}, err
+	}
 	uid, err := processUID(filepath.Join(base, "status"))
 	if err != nil {
 		return ProcessInfo{}, err
@@ -272,12 +368,18 @@ func inspectProcess(pid int) (ProcessInfo, error) {
 	}
 
 	info := ProcessInfo{
-		PID:     pid,
+		PID:   pid,
+		Start: start, Highest: -1, Anonymous: map[string]int{},
 		UID:     uid,
 		User:    username(uid),
 		Command: command,
 	}
 
+	info.Soft, info.Hard = limits(base)
+	if deep {
+		data, _ := os.ReadFile(filepath.Join(base, "cgroup"))
+		info.Cgroup = string(data)
+	}
 	for _, entry := range entries {
 		fd, err := strconv.Atoi(entry.Name())
 		if err != nil {
@@ -286,12 +388,16 @@ func inspectProcess(pid int) (ProcessInfo, error) {
 
 		path := filepath.Join(fdDir, entry.Name())
 
+		info.FDs++
+		if fd > info.Highest {
+			info.Highest = fd
+		}
 		target, err := os.Readlink(path)
 		if err != nil {
+			info.Unresolved++
+			info.Types.Unknown++
 			continue
 		}
-
-		info.FDs++
 
 		kind := classifyDescriptor(path, target)
 
@@ -304,6 +410,7 @@ func inspectProcess(pid int) (ProcessInfo, error) {
 			info.Types.Pipes++
 		case "anon":
 			info.Types.Anon++
+			info.Anonymous[strings.TrimPrefix(target, "anon_inode:")]++
 		case "device":
 			info.Types.Devices++
 		case "other":
@@ -313,7 +420,19 @@ func inspectProcess(pid int) (ProcessInfo, error) {
 		}
 
 		if isDeletedTarget(target) {
-			size := descriptorSize(path)
+			var st syscall.Stat_t
+			e := syscall.Stat(path, &st)
+			size := int64(-1)
+			blocks := int64(-1)
+			verified := false
+			if e == nil {
+				size = st.Size
+				blocks = st.Blocks * 512
+				verified = st.Nlink == 0 && st.Mode&syscall.S_IFMT == syscall.S_IFREG
+			}
+			if e == nil && !verified {
+				continue
+			}
 
 			info.Deleted = append(info.Deleted, DeletedFD{
 				PID:     pid,
@@ -321,11 +440,19 @@ func inspectProcess(pid int) (ProcessInfo, error) {
 				User:    info.User,
 				Command: command,
 				Target:  target,
-				Size:    size,
+				Size:    size, Blocks: blocks, Device: uint64(st.Dev), Inode: st.Ino, Verified: verified,
 			})
 		}
 	}
 
+	end, err := startTime(base)
+	if err != nil || end != start {
+		return ProcessInfo{}, errors.New("process identity changed")
+	}
+	if n, e := strconv.ParseUint(info.Soft, 10, 64); e == nil && n > 0 {
+		v := 100 * float64(info.FDs) / float64(n)
+		info.Usage = &v
+	}
 	return info, nil
 }
 
@@ -755,10 +882,94 @@ func sanitize(value string) string {
 	value = strings.ReplaceAll(value, "\n", " ")
 	value = strings.ReplaceAll(value, "\r", " ")
 
-	return strings.TrimSpace(value)
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return ' '
+		}
+		return r
+	}, value))
 }
 
 func fatal(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "fd-sentinel: "+format+"\n", args...)
 	os.Exit(1)
+}
+func startTime(base string) (uint64, error) {
+	data, err := os.ReadFile(filepath.Join(base, "stat"))
+	if err != nil {
+		return 0, err
+	}
+	i := strings.LastIndexByte(string(data), ')')
+	if i < 0 {
+		return 0, errors.New("invalid stat")
+	}
+	f := strings.Fields(string(data[i+1:]))
+	if len(f) < 20 {
+		return 0, errors.New("short stat")
+	}
+	return strconv.ParseUint(f[19], 10, 64)
+}
+func limits(base string) (string, string) {
+	data, err := os.ReadFile(filepath.Join(base, "limits"))
+	if err != nil {
+		return "?", "?"
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "Max open files") {
+			f := strings.Fields(strings.TrimPrefix(line, "Max open files"))
+			if len(f) >= 2 {
+				return f[0], f[1]
+			}
+		}
+	}
+	return "?", "?"
+}
+func printPressure(ps []ProcessInfo, c Config) {
+	fmt.Println("\nDESCRIPTOR PRESSURE")
+	sorted := append([]ProcessInfo(nil), ps...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		a, b := sorted[i].Usage, sorted[j].Usage
+		if a == nil {
+			return false
+		}
+		if b == nil {
+			return true
+		}
+		return *a > *b
+	})
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "PID\tFDS\tSOFT\tHARD\tUSAGE\tHIGHEST\tDELTA\tCOMMAND")
+	for i, p := range sorted {
+		if !c.All && i >= c.Limit {
+			break
+		}
+		usage, delta := "?", "-"
+		if p.Usage != nil {
+			usage = fmt.Sprintf("%.2f%%", *p.Usage)
+		}
+		if p.Growth != nil {
+			delta = fmt.Sprintf("%+d", *p.Growth)
+		}
+		fmt.Fprintf(w, "%d\t%d\t%s\t%s\t%s\t%d\t%s\t%s\n", p.PID, p.FDs, p.Soft, p.Hard, usage, p.Highest, delta, truncate(p.Command, 32))
+	}
+	w.Flush()
+}
+func printUnique(ds []DeletedFD) {
+	seen := map[[2]uint64]bool{}
+	var logical, allocated int64
+	unknown := 0
+	for _, d := range ds {
+		if !d.Verified {
+			unknown++
+			continue
+		}
+		key := [2]uint64{d.Device, d.Inode}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		logical += d.Size
+		allocated += d.Blocks
+	}
+	fmt.Printf("\nVerified unlinked regular inodes: %d | logical: %s | allocated: %s | unverified candidates: %d\n", len(seen), formatBytes(logical), formatBytes(allocated), unknown)
 }
